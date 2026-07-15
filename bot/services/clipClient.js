@@ -114,8 +114,8 @@ async function getTextEmbedding(text) {
 
       const inputs = tokenizer(text, { padding: true, truncation: true });
       
-      // Matn embeddingini umumiy CLIP modelning get_text_features metodi bilan olamiz
-      const output = await model.get_text_features(inputs);
+      // Matn embeddingini umumiy CLIP modelning getTextFeatures metodi bilan olamiz
+      const output = await model.getTextFeatures(inputs);
       const embeddingData = Array.from(output.data);
 
       // Normallashtirish
