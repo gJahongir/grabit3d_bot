@@ -8,7 +8,7 @@ const input = require('input');
 const { TelegramClient } = require('telegram');
 const { StringSession } = require('telegram/sessions');
 
-const Model3D = require('./models/Model3D');
+const Model3D = require('./models/Models3D');
 
 const apiId = Number(process.env.TG_API_ID);
 const apiHash = process.env.TG_API_HASH;

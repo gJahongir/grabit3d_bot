@@ -158,12 +158,27 @@ async function findBestMatches(queryEmbedding, topK = 5, minScore = 0.5) {
  * cosine similarity = dot product.
  */
 function cosineSimilarityF32(a, b) {
+  // Dot product hisoblash
   let dot = 0;
+  let normA = 0;
+  let normB = 0;
+  
   const len = Math.min(a.length, b.length);
   for (let i = 0; i < len; i++) {
     dot += a[i] * b[i];
+    normA += a[i] * a[i];
+    normB += b[i] * b[i];
   }
-  return dot;
+  
+  // Cosine similarity = dot / (|A| * |B|)
+  const magnitudeA = Math.sqrt(normA);
+  const magnitudeB = Math.sqrt(normB);
+  
+  if (magnitudeA === 0 || magnitudeB === 0) {
+    return 0;
+  }
+  
+  return dot / (magnitudeA * magnitudeB);
 }
 
 /**

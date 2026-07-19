@@ -4,6 +4,7 @@ require('dns').setDefaultResultOrder('ipv4first');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
+const https = require('https');
 const mongoose = require('mongoose');
 const axios = require('axios');
 const { Telegraf, Markup } = require('telegraf');
@@ -25,7 +26,19 @@ if (!process.env.MONGODB_URI) {
   process.exit(1);
 }
 
-const bot = new Telegraf(process.env.BOT_TOKEN);
+// ─── Telegraf bilan Telegram API timeout muammosini hal qilish ──────────────
+const httpsAgent = new https.Agent({
+  keepAlive: true,
+  timeout: 30000 // 30 sekund
+});
+
+const bot = new Telegraf(process.env.BOT_TOKEN, {
+  telegram: {
+    apiRoot: 'https://api.telegram.org',
+    agent: httpsAgent,
+    timeout: 30000 // 30 sekund
+  }
+});
 
 // ─── /start ──────────────────────────────────────────────────────────────────
 bot.start((ctx) => {
@@ -156,12 +169,40 @@ bot.on('photo', async (ctx) => {
   let tempImagePath = null;
 
   try {
-    // 1. Rasmni yuklab olish
+    // 1. Rasmni yuklab olish (retry logic bilan)
     const photos = ctx.message.photo;
     const fileId = photos[photos.length - 1].file_id;
     const fileLink = await ctx.telegram.getFileLink(fileId);
 
-    const imageResponse = await axios.get(fileLink.href, { responseType: 'arraybuffer' });
+    let imageResponse;
+    let lastError;
+    
+    // Retry logic: 3 ta harakat
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        console.log(`📥 Rasm yuklanmoqda (${attempt}/3): ${fileLink.href}`);
+        imageResponse = await axios.get(fileLink.href, { 
+          responseType: 'arraybuffer',
+          timeout: 60000 + (attempt * 10000), // 60s, 70s, 80s
+          httpAgent: new (require('http').Agent)({ keepAlive: true }),
+          httpsAgent: httpsAgent
+        });
+        console.log(`✅ Rasm yuklandi (${imageResponse.data.length} bayt)`);
+        break; // Muvaffaqiyat
+      } catch (err) {
+        lastError = err;
+        if (attempt < 3) {
+          const delay = Math.pow(2, attempt - 1) * 1000; // 1s, 2s, 4s
+          console.warn(`⚠️ Rasm yuklanish xatosi (${attempt}/3), ${delay}ms kutilmoqda...`);
+          await new Promise(r => setTimeout(r, delay));
+        }
+      }
+    }
+    
+    if (!imageResponse) {
+      throw new Error(`Rasm yuklanib bo'lmadi: ${lastError?.message || 'Noma\'lum xatolik'}`);
+    }
+
     tempImagePath = path.join(os.tmpdir(), `grabit3d_query_${ctx.from.id}_${Date.now()}.jpg`);
     fs.writeFileSync(tempImagePath, Buffer.from(imageResponse.data));
 
@@ -242,7 +283,18 @@ bot.on('photo', async (ctx) => {
 
   } catch (error) {
     console.error('Rasm qidiruv xatoligi:', error);
-    ctx.reply('❌ Xatolik yuz berdi: ' + error.message);
+    
+    let errorMsg = '❌ Xatolik yuz berdi';
+    
+    if (error.message?.includes('ETIMEDOUT') || error.code === 'ETIMEDOUT') {
+      errorMsg = '⏱️ Rasm yuklanish vaqti tugadi.\n\n💡 Iltimos:\n• Broyzer keshini tozalang\n• Internet ulanishini tekshiring\n• Bir oz vaqtdan keyin qayta urinib ko\'ring';
+    } else if (error.message?.includes('Rasm embedding')) {
+      errorMsg = '🧠 Rasm tahlilida xatolik.\n\n💡 Boshqa rasm bilan urinib ko\'ring.';
+    } else if (error.message?.includes('Rasm yuklanib')) {
+      errorMsg = '📥 Rasm yuklanib bo\'lmadi.\n\n💡 Internet ulanishini tekshiring va qayta urinib ko\'ring.';
+    }
+    
+    ctx.reply(errorMsg);
   } finally {
     if (tempImagePath && fs.existsSync(tempImagePath)) {
       fs.unlinkSync(tempImagePath);
@@ -344,7 +396,14 @@ bot.on('text', async (ctx) => {
 
   } catch (error) {
     console.error('Matn qidiruv xatoligi:', error);
-    ctx.reply('❌ Xatolik yuz berdi: ' + error.message);
+    
+    let errorMsg = '❌ Qidiruv xatoligi';
+    
+    if (error.message?.includes('embedding')) {
+      errorMsg = '🧠 Matn tahlilida xatolik.\n\n💡 Boshqa so\'zlar bilan urinib ko\'ring.';
+    }
+    
+    ctx.reply(errorMsg);
   }
 });
 
@@ -372,17 +431,42 @@ bot.on('callback_query', async (ctx) => {
     } else if (data.startsWith('download_')) {
       // download_channelUsername_messageId
       const parts = data.split('_');
-      const channelUsername = parts[1];
+      let channelUsername = parts[1];
       const messageId = Number(parts[2]);
+
+      // @ belgisini olib tashlash (agar bor bo'lsa)
+      if (channelUsername.startsWith('@')) {
+        channelUsername = channelUsername.substring(1);
+      }
 
       await ctx.answerCbQuery('📥 Yuborilmoqda...');
       try {
+        console.log(`📤 Forward qilmoqda: @${channelUsername}, messageId: ${messageId}`);
         await ctx.telegram.forwardMessage(ctx.chat.id, `@${channelUsername}`, messageId);
+        console.log(`✅ Forward muvaffaqiyatli`);
       } catch (fwdErr) {
-        console.error(`Forward xatoligi:`, fwdErr.message);
-        await ctx.reply(
-          `⚠️ Faylni yuborib bo'lmadi — fayl kanaldan o'chirilgan yoki bot kanalga kira olmayapti.`
-        );
+        console.error(`❌ Forward xatoligi (${channelUsername} / ${messageId}):`, fwdErr.message);
+        let errorMsg = '⚠️ Faylni yuborib bo\'lmadi.';
+        
+        if (fwdErr.message.includes('chat_not_found')) {
+          errorMsg += '\n\nSabab: Kanal topilmadi yoki nomi xato.';
+        } else if (fwdErr.message.includes('not_found')) {
+          errorMsg += '\n\nSabab: Xabar kanaldan o\'chirilgan.';
+        } else if (fwdErr.message.includes('FORBIDDEN')) {
+          errorMsg += '\n\nSabab: Bot kanalga kirava olmayapti.';
+        } else if (fwdErr.message.includes('permission')) {
+          errorMsg += '\n\nSabab: Bot\'ning admin huquqi yo\'q.';
+        }
+        
+        // Qo'shimcha diagnostika: xatolik matnini ham yuboramiz (keyin olib tashlashingiz mumkin)
+        try {
+          const raw = fwdErr.description || fwdErr.message || JSON.stringify(fwdErr);
+          errorMsg += `\n\nDebug: ${raw}`;
+        } catch (e) {
+          // agar stringify paytida xatolik bo'lsa, uni e'tiborsiz qoldiramiz
+        }
+
+        await ctx.reply(errorMsg);
       }
 
     } else if (data === 'cgtrader_search') {
@@ -448,7 +532,11 @@ async function sendResultsPage(ctx, userId, geminiInfo, isEdit = false) {
   // Yuklab olish tugmalari (har bir natija uchun)
   const downloadRow = pageData.items.map((match, i) => {
     const num = pageData.page * session.pageSize + i + 1;
-    return Markup.button.callback(`⬇️ #${num}`, `download_${match.channelUsername}_${match.messageId}`);
+    // @ belgisini olib tashla callback data'da (faqat username)
+    const username = match.channelUsername.startsWith('@') 
+      ? match.channelUsername.substring(1) 
+      : match.channelUsername;
+    return Markup.button.callback(`⬇️ #${num}`, `download_${username}_${match.messageId}`);
   });
   buttons.push(downloadRow);
 

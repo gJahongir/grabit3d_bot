@@ -1,9 +1,9 @@
-const { pipeline, RawImage, AutoTokenizer, CLIPModel } = require('@huggingface/transformers');
+const { pipeline, RawImage, AutoTokenizer, CLIPTextModelWithProjection } = require('@huggingface/transformers');
 
 // Modelni faqat bir marta yuklaymiz (og'ir jarayon), keyin qayta ishlatamiz
 let imageExtractorPromise = null;
-let clipModelPromise = null;
 let textTokenizerPromise = null;
+let clipTextModelPromise = null;
 
 /**
  * Rasm uchun CLIP feature extraction pipeline'ni qaytaradi.
@@ -32,31 +32,6 @@ function getImageExtractor() {
 }
 
 /**
- * Umumiy CLIPModel (u keshdagi model.onnx faylidan tezda yuklanadi).
- */
-function getCLIPModel() {
-  if (!clipModelPromise) {
-    const modelName = process.env.CLIP_MODEL || 'Xenova/clip-vit-base-patch32';
-    console.log(`⏳ CLIP model yuklanmoqda: ${modelName}...`);
-    clipModelPromise = CLIPModel.from_pretrained(modelName, {
-      fetch_options: {
-        timeout: 300000
-      }
-    })
-      .then((model) => {
-        console.log(`✅ CLIP model tayyor: ${modelName}`);
-        return model;
-      })
-      .catch((err) => {
-        console.error('❌ CLIP model yuklanmadi:', err.message);
-        clipModelPromise = null;
-        throw err;
-      });
-  }
-  return clipModelPromise;
-}
-
-/**
  * CLIP tokenizer'ni qaytaradi.
  */
 function getTextTokenizer() {
@@ -78,6 +53,27 @@ function getTextTokenizer() {
 }
 
 /**
+ * CLIP text model'ni qaytaradi.
+ */
+function getCLIPTextModel() {
+  if (!clipTextModelPromise) {
+    const modelName = process.env.CLIP_MODEL || 'Xenova/clip-vit-base-patch32';
+    console.log(`⏳ CLIP text model yuklanmoqda: ${modelName}...`);
+    clipTextModelPromise = CLIPTextModelWithProjection.from_pretrained(modelName)
+      .then((model) => {
+        console.log(`✅ CLIP text model tayyor: ${modelName}`);
+        return model;
+      })
+      .catch((err) => {
+        console.error('❌ CLIP text model yuklanmadi:', err.message);
+        clipTextModelPromise = null;
+        throw err;
+      });
+  }
+  return clipTextModelPromise;
+}
+
+/**
  * Rasm faylini CLIP orqali vektorga (embedding) aylantiradi.
  */
 async function getImageEmbedding(imagePath) {
@@ -87,7 +83,17 @@ async function getImageEmbedding(imagePath) {
       const extractor = await getImageExtractor();
       const image = await RawImage.read(imagePath);
       const output = await extractor(image, { pooling: 'mean', normalize: true });
-      return Array.from(output.data);
+      let embeddingData = Array.from(output.data);
+
+      // Normallashtirish (etibariga normalization allaqachon qilingan)
+      const norm = Math.sqrt(embeddingData.reduce((sum, v) => sum + v * v, 0));
+      if (norm > 0.01) { // Agar norm oldindan normalized emas bo'lsa
+        for (let i = 0; i < embeddingData.length; i++) {
+          embeddingData[i] /= norm;
+        }
+      }
+
+      return embeddingData;
     } catch (err) {
       lastError = err;
       if (attempt === 1) {
@@ -101,26 +107,28 @@ async function getImageEmbedding(imagePath) {
 
 /**
  * Matn so'rovini CLIP orqali vektorga aylantiradi.
- * CLIPModel text encoderi orqali hisoblaydi.
+ * Tokenizer + TextModel bilan hisoblaydi.
  */
 async function getTextEmbedding(text) {
   let lastError;
   for (let attempt = 1; attempt <= 2; attempt++) {
     try {
-      const [tokenizer, model] = await Promise.all([
+      const [tokenizer, textModel] = await Promise.all([
         getTextTokenizer(),
-        getCLIPModel()
+        getCLIPTextModel()
       ]);
 
+      // Matnni tokenize qilish
       const inputs = tokenizer(text, { padding: true, truncation: true });
       
-      // Matn embeddingini umumiy CLIP modelning getTextFeatures metodi bilan olamiz
-      const output = await model.getTextFeatures(inputs);
-      const embeddingData = Array.from(output.data);
+      // Text embedding'ni hisoblash
+      const output = await textModel(inputs);
+      const textEmbeddings = output.text_embeds; // shape: [1, 512]
+      let embeddingData = Array.from(textEmbeddings.data);
 
       // Normallashtirish
       const norm = Math.sqrt(embeddingData.reduce((sum, v) => sum + v * v, 0));
-      if (norm > 0) {
+      if (norm > 0.01) {
         for (let i = 0; i < embeddingData.length; i++) {
           embeddingData[i] /= norm;
         }
@@ -131,7 +139,7 @@ async function getTextEmbedding(text) {
       lastError = err;
       if (attempt === 1) {
         console.warn(`⚠️ Matn embedding xatoligi (qayta urinilmoqda): ${err.message}`);
-        clipModelPromise = null;
+        clipTextModelPromise = null;
         textTokenizerPromise = null;
       }
     }
@@ -158,7 +166,7 @@ async function preloadModels() {
   try {
     await Promise.all([
       getTextTokenizer(),
-      getCLIPModel(),
+      getCLIPTextModel(),
       getImageExtractor()
     ]);
     console.log('✅ Barcha CLIP modellari tayyor!');
