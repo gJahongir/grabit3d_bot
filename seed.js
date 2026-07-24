@@ -7,7 +7,7 @@ require('dotenv').config();
 require('dns').setDefaultResultOrder('ipv4first');
 
 const mongoose = require('mongoose');
-const Model3D = require('./models/Models3D');
+const Model3D = require('./bot/models/Models3D');
 
 // ─── Realiktik 3D model kategoriyalari va nomlari ────────────────────────────
 

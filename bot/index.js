@@ -4,10 +4,11 @@ require('dns').setDefaultResultOrder('ipv4first');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const https = require('https');
 const mongoose = require('mongoose');
 const axios = require('axios');
 const { Telegraf, Markup } = require('telegraf');
+const { TelegramClient } = require('telegram');
+const { StringSession } = require('telegram/sessions');
 
 const { getImageEmbedding, getTextEmbedding, preloadModels } = require('./services/clipClient');
 const { loadCatalog, findBestMatches, refreshCatalog, getCatalogInfo } = require('./services/vectorSearch');
@@ -27,18 +28,18 @@ if (!process.env.MONGODB_URI) {
 }
 
 // ─── Telegraf bilan Telegram API timeout muammosini hal qilish ──────────────
-const httpsAgent = new https.Agent({
-  keepAlive: true,
-  timeout: 30000 // 30 sekund
-});
-
 const bot = new Telegraf(process.env.BOT_TOKEN, {
   telegram: {
     apiRoot: 'https://api.telegram.org',
-    agent: httpsAgent,
-    timeout: 30000 // 30 sekund
+    timeout: 60000 // 60 sekund
   }
 });
+
+const TG_API_ID = Number(process.env.TG_API_ID || 0);
+const TG_API_HASH = process.env.TG_API_HASH || '';
+const TG_SESSION = process.env.TG_SESSION || '';
+let channelClient = null;
+let channelClientPromise = null;
 
 // ─── /start ──────────────────────────────────────────────────────────────────
 bot.start((ctx) => {
@@ -181,11 +182,9 @@ bot.on('photo', async (ctx) => {
     for (let attempt = 1; attempt <= 3; attempt++) {
       try {
         console.log(`📥 Rasm yuklanmoqda (${attempt}/3): ${fileLink.href}`);
-        imageResponse = await axios.get(fileLink.href, { 
+        imageResponse = await axios.get(fileLink.href, {
           responseType: 'arraybuffer',
-          timeout: 60000 + (attempt * 10000), // 60s, 70s, 80s
-          httpAgent: new (require('http').Agent)({ keepAlive: true }),
-          httpsAgent: httpsAgent
+          timeout: 60000 + (attempt * 10000) // 60s, 70s, 80s
         });
         console.log(`✅ Rasm yuklandi (${imageResponse.data.length} bayt)`);
         break; // Muvaffaqiyat
@@ -429,42 +428,44 @@ bot.on('callback_query', async (ctx) => {
       await sendResultsPage(ctx, ctx.from.id, null, true);
 
     } else if (data.startsWith('download_')) {
-      // download_channelUsername_messageId
-      const parts = data.split('_');
-      let channelUsername = parts[1];
-      const messageId = Number(parts[2]);
+      // download_[encodedUsername]|[messageId]|[photoMessageId?]
+      const payload = data.replace(/^download_/, '');
+      const parts = payload.split('|');
+
+      if (parts.length < 2) {
+        return ctx.answerCbQuery('⚠️ Download parametrlari xato.');
+      }
+
+      let channelUsername = decodeURIComponent(parts[0]);
+      const primaryMessageId = Number(parts[1]);
+      const fallbackMessageId = Number(parts[2] || 0);
 
       // @ belgisini olib tashlash (agar bor bo'lsa)
       if (channelUsername.startsWith('@')) {
         channelUsername = channelUsername.substring(1);
       }
 
-      await ctx.answerCbQuery('📥 Yuborilmoqda...');
+      ctx.answerCbQuery('📥 Yuborilmoqda...').catch(() => {});
       try {
-        console.log(`📤 Forward qilmoqda: @${channelUsername}, messageId: ${messageId}`);
-        await ctx.telegram.forwardMessage(ctx.chat.id, `@${channelUsername}`, messageId);
-        console.log(`✅ Forward muvaffaqiyatli`);
+        await sendChannelMediaToChat(ctx, channelUsername, primaryMessageId, fallbackMessageId);
+        console.log(`✅ Kanal media chatga muvaffaqiyatli yuborildi`);
       } catch (fwdErr) {
-        console.error(`❌ Forward xatoligi (${channelUsername} / ${messageId}):`, fwdErr.message);
+        const raw = fwdErr.description || fwdErr.message || JSON.stringify(fwdErr);
+        console.error(`❌ Kanal media olish/yuborish xatoligi (${channelUsername} / ${primaryMessageId}):`, raw);
+
         let errorMsg = '⚠️ Faylni yuborib bo\'lmadi.';
         
-        if (fwdErr.message.includes('chat_not_found')) {
+        if (raw.includes('chat_not_found')) {
           errorMsg += '\n\nSabab: Kanal topilmadi yoki nomi xato.';
-        } else if (fwdErr.message.includes('not_found')) {
-          errorMsg += '\n\nSabab: Xabar kanaldan o\'chirilgan.';
-        } else if (fwdErr.message.includes('FORBIDDEN')) {
+        } else if (raw.includes('not_found') || raw.includes('message to forward not found')) {
+          errorMsg += '\n\nSabab: Xabar kanaldan o\'chirilgan yoki botga kanalga kirish huquqi yo\'q.';
+        } else if (raw.includes('FORBIDDEN')) {
           errorMsg += '\n\nSabab: Bot kanalga kirava olmayapti.';
-        } else if (fwdErr.message.includes('permission')) {
+        } else if (raw.includes('permission')) {
           errorMsg += '\n\nSabab: Bot\'ning admin huquqi yo\'q.';
         }
         
-        // Qo'shimcha diagnostika: xatolik matnini ham yuboramiz (keyin olib tashlashingiz mumkin)
-        try {
-          const raw = fwdErr.description || fwdErr.message || JSON.stringify(fwdErr);
-          errorMsg += `\n\nDebug: ${raw}`;
-        } catch (e) {
-          // agar stringify paytida xatolik bo'lsa, uni e'tiborsiz qoldiramiz
-        }
+        errorMsg += `\n\nDebug: ${raw}`;
 
         await ctx.reply(errorMsg);
       }
@@ -536,7 +537,9 @@ async function sendResultsPage(ctx, userId, geminiInfo, isEdit = false) {
     const username = match.channelUsername.startsWith('@') 
       ? match.channelUsername.substring(1) 
       : match.channelUsername;
-    return Markup.button.callback(`⬇️ #${num}`, `download_${username}_${match.messageId}`);
+    const encodedUsername = encodeURIComponent(username);
+    const photoMessageId = match.photoMessageId || 0;
+    return Markup.button.callback(`⬇️ #${num}`, `download_${encodedUsername}|${match.messageId}|${photoMessageId}`);
   });
   buttons.push(downloadRow);
 
@@ -560,6 +563,78 @@ async function sendResultsPage(ctx, userId, geminiInfo, isEdit = false) {
     }
   } else {
     await ctx.reply(text, { parse_mode: 'Markdown', ...keyboard });
+  }
+}
+
+async function getChannelClient() {
+  if (!TG_API_ID || !TG_API_HASH || !TG_SESSION) {
+    throw new Error('TG_API_ID / TG_API_HASH / TG_SESSION mavjud emas. Kanal media olish uchun user session kerak.');
+  }
+
+  if (channelClient) {
+    return channelClient;
+  }
+
+  if (!channelClientPromise) {
+    channelClientPromise = (async () => {
+      const client = new TelegramClient(new StringSession(TG_SESSION), TG_API_ID, TG_API_HASH, {
+        connectionRetries: 3
+      });
+
+      await client.connect();
+      console.log('✅ Telegram user session bilan kanal client ulanmoqda');
+      channelClient = client;
+      return client;
+    })().catch((err) => {
+      channelClientPromise = null;
+      throw err;
+    });
+  }
+
+  return await channelClientPromise;
+}
+
+async function sendChannelMediaToChat(ctx, channelUsername, primaryMessageId, fallbackMessageId = 0) {
+  const client = await getChannelClient();
+  const channel = channelUsername.startsWith('@') ? channelUsername.slice(1) : channelUsername;
+  const candidateIds = [primaryMessageId];
+  if (fallbackMessageId > 0 && fallbackMessageId !== primaryMessageId) {
+    candidateIds.push(fallbackMessageId);
+  }
+
+  const inputEntity = await client.getInputEntity(channel);
+  const messages = await client.getMessages(inputEntity, {
+    ids: candidateIds
+  });
+
+  const message = messages.find((msg) => msg.id === primaryMessageId)
+    || messages.find((msg) => msg.id === fallbackMessageId)
+    || messages[0];
+
+  if (!message) {
+    throw new Error('message to forward not found');
+  }
+
+  let fileName = `channel_${message.id}.bin`;
+  let buffer;
+
+  if (message.document) {
+    const filenameAttr = (message.document.attributes || []).find(
+      (attr) => attr.className === 'DocumentAttributeFilename'
+    );
+    fileName = filenameAttr ? filenameAttr.fileName : fileName;
+    buffer = await client.downloadMedia(message);
+    await ctx.telegram.sendDocument(ctx.chat.id, {
+      source: Buffer.from(buffer),
+      filename: fileName
+    });
+  } else if (message.photo) {
+    buffer = await client.downloadMedia(message);
+    await ctx.telegram.sendPhoto(ctx.chat.id, {
+      source: Buffer.from(buffer)
+    });
+  } else {
+    throw new Error('message to forward not found');
   }
 }
 
@@ -590,6 +665,34 @@ bot.catch((err, ctx) => {
 });
 
 // ─── Botni ishga tushirish ──────────────────────────────────────────────────
+async function launchBotWithRetry(maxAttempts = 3) {
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      await axios.get(`https://api.telegram.org/bot${process.env.BOT_TOKEN}/getMe`, {
+        timeout: 60000
+      });
+
+      await bot.launch({ dropPendingUpdates: true });
+      console.log('');
+      console.log('═══════════════════════════════════════════');
+      console.log('  🤖 Grabit3D Bot ishga tushdi!');
+      console.log('  📸 Rasm qidiruv ✅');
+      console.log('  ✍️  Matn qidiruv ✅');
+      console.log('  🌐 CGTrader fallback ✅');
+      console.log('  📊 Statistika ✅');
+      console.log('═══════════════════════════════════════════');
+      console.log('');
+      return;
+    } catch (err) {
+      console.warn(`⚠️ Telegraf launch urinishi ${attempt}/${maxAttempts} muvaffaqiyatsiz: ${err.message}`);
+      if (attempt === maxAttempts) {
+        throw err;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 1000));
+    }
+  }
+}
+
 async function main() {
   try {
     await mongoose.connect(process.env.MONGODB_URI);
@@ -609,16 +712,7 @@ async function main() {
   // CLIP modellarini oldindan yuklash (birinchi qidiruvda timeout bo'lmasligi uchun)
   await preloadModels();
 
-  bot.launch();
-  console.log('');
-  console.log('═══════════════════════════════════════════');
-  console.log('  🤖 Grabit3D Bot ishga tushdi!');
-  console.log('  📸 Rasm qidiruv ✅');
-  console.log('  ✍️  Matn qidiruv ✅');
-  console.log('  🌐 CGTrader fallback ✅');
-  console.log('  📊 Statistika ✅');
-  console.log('═══════════════════════════════════════════');
-  console.log('');
+  await launchBotWithRetry();
 }
 
 main().catch((err) => {

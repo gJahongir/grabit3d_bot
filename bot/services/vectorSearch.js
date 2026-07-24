@@ -3,11 +3,19 @@ const { cosineSimilarity } = require('./clipClient');
 
 /**
  * Xotiradagi katalog — barcha embedding'li modellar shu yerda saqlanadi.
- * Har bir element: { _id, modelCode, channelUsername, messageId, documentFileName, caption, category, tags, embedding }
+ * Har bir element: { _id, modelCode, channelUsername, messageId, photoMessageId, documentFileName, caption, category, tags, embedding }
  */
 let catalog = [];
 let catalogLoaded = false;
 let lastLoadTime = null;
+
+function getVectorNorm(values) {
+  let sum = 0;
+  for (let i = 0; i < values.length; i++) {
+    sum += values[i] * values[i];
+  }
+  return Math.sqrt(sum);
+}
 
 /**
  * MongoDB'dan barcha embedding'li hujjatlarni xotiraga yuklaydi.
@@ -30,6 +38,7 @@ async function loadCatalog(forceReload = false) {
       modelCode: 1,
       channelUsername: 1,
       messageId: 1,
+      photoMessageId: 1,
       documentFileName: 1,
       caption: 1,
       category: 1,
@@ -38,18 +47,24 @@ async function loadCatalog(forceReload = false) {
     }
   ).lean();
 
-  // Float32Array'ga o'tkazish — cosine similarity tezroq ishlaydi
-  catalog = docs.map((doc) => ({
-    _id: doc._id,
-    modelCode: doc.modelCode,
-    channelUsername: doc.channelUsername,
-    messageId: doc.messageId,
-    documentFileName: doc.documentFileName,
-    caption: doc.caption || '',
-    category: doc.category || '',
-    tags: doc.tags || [],
-    embedding: new Float32Array(doc.embedding)
-  }));
+  // Float32Array'ga o'tkazish va normlarni oldindan hisoblash.
+  // Bu har bir so'rovda norm va sqrt hisoblashni yo'qotadi.
+  catalog = docs.map((doc) => {
+    const embedding = new Float32Array(doc.embedding);
+    return {
+      _id: doc._id,
+      modelCode: doc.modelCode,
+      channelUsername: doc.channelUsername,
+      messageId: doc.messageId,
+      photoMessageId: doc.photoMessageId || null,
+      documentFileName: doc.documentFileName,
+      caption: doc.caption || '',
+      category: doc.category || '',
+      tags: doc.tags || [],
+      embedding,
+      norm: getVectorNorm(embedding)
+    };
+  });
 
   catalogLoaded = true;
   lastLoadTime = new Date();
@@ -78,6 +93,7 @@ async function refreshCatalog() {
       modelCode: 1,
       channelUsername: 1,
       messageId: 1,
+      photoMessageId: 1,
       documentFileName: 1,
       caption: 1,
       category: 1,
@@ -89,16 +105,19 @@ async function refreshCatalog() {
   let added = 0;
   for (const doc of newDocs) {
     if (!existingIds.has(doc._id.toString())) {
+      const embedding = new Float32Array(doc.embedding);
       catalog.push({
         _id: doc._id,
         modelCode: doc.modelCode,
         channelUsername: doc.channelUsername,
         messageId: doc.messageId,
+        photoMessageId: doc.photoMessageId || null,
         documentFileName: doc.documentFileName,
         caption: doc.caption || '',
         category: doc.category || '',
         tags: doc.tags || [],
-        embedding: new Float32Array(doc.embedding)
+        embedding,
+        norm: getVectorNorm(embedding)
       });
       added++;
     }
@@ -127,29 +146,56 @@ async function findBestMatches(queryEmbedding, topK = 5, minScore = 0.5) {
     ? queryEmbedding
     : new Float32Array(queryEmbedding);
 
-  // Barcha modellar bilan cosine similarity hisoblash
-  const scored = [];
+  const queryNorm = getVectorNorm(queryVec);
+  if (queryNorm === 0) {
+    return [];
+  }
+
+  const best = [];
   for (const item of catalog) {
-    const score = cosineSimilarityF32(queryVec, item.embedding);
-    if (score >= minScore) {
-      scored.push({
-        _id: item._id,
-        modelCode: item.modelCode,
-        channelUsername: item.channelUsername,
-        messageId: item.messageId,
-        documentFileName: item.documentFileName,
-        caption: item.caption,
-        category: item.category,
-        tags: item.tags,
-        score
-      });
+    let dot = 0;
+    const len = Math.min(queryVec.length, item.embedding.length);
+
+    for (let i = 0; i < len; i++) {
+      dot += queryVec[i] * item.embedding[i];
+    }
+
+    if (item.norm === 0) {
+      continue;
+    }
+
+    const score = dot / (queryNorm * item.norm);
+    if (score < minScore) {
+      continue;
+    }
+
+    const candidate = {
+      _id: item._id,
+      modelCode: item.modelCode,
+      channelUsername: item.channelUsername,
+      messageId: item.messageId,
+      photoMessageId: item.photoMessageId,
+      documentFileName: item.documentFileName,
+      caption: item.caption,
+      category: item.category,
+      tags: item.tags,
+      score
+    };
+
+    if (best.length < topK) {
+      best.push(candidate);
+      best.sort((a, b) => b.score - a.score);
+      continue;
+    }
+
+    const worst = best[best.length - 1];
+    if (score > worst.score) {
+      best[best.length - 1] = candidate;
+      best.sort((a, b) => b.score - a.score);
     }
   }
 
-  // Eng yuqori baldan pastga saralash
-  scored.sort((a, b) => b.score - a.score);
-
-  return scored.slice(0, topK);
+  return best;
 }
 
 /**
